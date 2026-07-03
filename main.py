@@ -12,7 +12,6 @@ try:
 except ImportError:
     resource = None
 
-
 URL = "https://static.secrets.su/example.zip"
 OUTPUT = Path("example.zip")
 
@@ -138,7 +137,7 @@ def build_connector(streams: int) -> aiohttp.TCPConnector:
         limit_per_host=streams,
         force_close=True,
         enable_cleanup_closed=True,
-        ttl_dns_cache=300,
+        ssl=False,
     )
 
 
@@ -161,9 +160,9 @@ async def probe(session: aiohttp.ClientSession, url: str) -> tuple[str, int, boo
         return final_url, int(content_length), True
 
     async with session.get(
-        url,
-        headers={"Range": "bytes=0-0"},
-        allow_redirects=True,
+            url,
+            headers={"Range": "bytes=0-0"},
+            allow_redirects=True,
     ) as response:
         final_url = str(response.url)
 
@@ -182,10 +181,10 @@ async def probe(session: aiohttp.ClientSession, url: str) -> tuple[str, int, boo
 
 
 async def bench_one(
-    session: aiohttp.ClientSession,
-    url: str,
-    start: int,
-    end: int,
+        session: aiohttp.ClientSession,
+        url: str,
+        start: int,
+        end: int,
 ) -> int:
     headers = {"Range": f"bytes={start}-{end}"}
     received = 0
@@ -205,9 +204,9 @@ async def bench_one(
 
 
 async def benchmark_stream_count(
-    url: str,
-    total_size: int,
-    candidates: list[int],
+        url: str,
+        total_size: int,
+        candidates: list[int],
 ) -> int:
     good_results: list[tuple[int, float]] = []
 
@@ -228,10 +227,10 @@ async def benchmark_stream_count(
         connector = build_connector(streams)
 
         async with aiohttp.ClientSession(
-            timeout=timeout,
-            headers=build_headers(),
-            auto_decompress=False,
-            connector=connector,
+                timeout=timeout,
+                headers=build_headers(),
+                auto_decompress=False,
+                connector=connector,
         ) as session:
             tasks = []
             cursor = 0
@@ -274,10 +273,10 @@ def build_parts(total_size: int, streams: int) -> list[PartProgress]:
 
 
 async def download_range(
-    session: aiohttp.ClientSession,
-    url: str,
-    output_path: Path,
-    part: PartProgress,
+        session: aiohttp.ClientSession,
+        url: str,
+        output_path: Path,
+        part: PartProgress,
 ) -> None:
     if part.started_at == 0.0:
         part.started_at = time.monotonic()
@@ -332,9 +331,9 @@ async def download_range(
 
 
 async def download_single(
-    session: aiohttp.ClientSession,
-    url: str,
-    output_path: Path,
+        session: aiohttp.ClientSession,
+        url: str,
+        output_path: Path,
 ) -> None:
     async with session.get(url) as response:
         response.raise_for_status()
@@ -376,9 +375,9 @@ def render_progress(parts: list[PartProgress], total_size: int, started_at: floa
 
 
 async def progress_reporter(
-    parts: list[PartProgress],
-    total_size: int,
-    stop_event: asyncio.Event,
+        parts: list[PartProgress],
+        total_size: int,
+        stop_event: asyncio.Event,
 ) -> None:
     started_at = time.monotonic()
 
@@ -411,10 +410,10 @@ async def main() -> None:
     timeout = build_timeout()
 
     async with aiohttp.ClientSession(
-        timeout=timeout,
-        headers=build_headers(),
-        auto_decompress=False,
-        connector=build_connector(MAX_STREAMS_HARD),
+            timeout=timeout,
+            headers=build_headers(),
+            auto_decompress=False,
+            connector=build_connector(MAX_STREAMS_HARD),
     ) as session:
         final_url, total_size, can_range = await probe(session, URL)
 
@@ -428,10 +427,10 @@ async def main() -> None:
 
     if not can_range:
         async with aiohttp.ClientSession(
-            timeout=timeout,
-            headers=build_headers(),
-            auto_decompress=False,
-            connector=build_connector(1),
+                timeout=timeout,
+                headers=build_headers(),
+                auto_decompress=False,
+                connector=build_connector(1),
         ) as session:
             await download_single(session, final_url, OUTPUT)
         print("Готово. Сервер без Range, скачал в 1 поток.")
@@ -458,10 +457,10 @@ async def main() -> None:
     stop_event = asyncio.Event()
 
     async with aiohttp.ClientSession(
-        timeout=timeout,
-        headers=build_headers(),
-        auto_decompress=False,
-        connector=build_connector(selected_streams),
+            timeout=timeout,
+            headers=build_headers(),
+            auto_decompress=False,
+            connector=build_connector(selected_streams),
     ) as session:
         reporter_task = asyncio.create_task(
             progress_reporter(parts, total_size, stop_event)
