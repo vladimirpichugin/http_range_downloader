@@ -1,22 +1,27 @@
+import argparse
 import asyncio
 import math
+import os
+import re
+import stat
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import quote
 
 import aiohttp
+from yarl import URL
+
+from connection import Connection, ProxySettings
 
 try:
     import resource
 except ImportError:
     resource = None
 
-URL = "https://static.secrets.su/example.zip"
-OUTPUT = Path("example.zip")
-
-REQUESTED_STREAMS = 0
-AUTO_TUNE = True
 STREAM_CANDIDATES = [4, 8, 12, 16]
 
 CHUNK_SIZE = 4 * 1024 * 1024
@@ -25,7 +30,7 @@ SOCK_CONNECT_TIMEOUT = 30
 SOCK_READ_TIMEOUT = 300
 
 MAX_RETRIES_PER_PART = 30
-PROGRESS_INTERVAL = 1.0
+PROGRESS_INTERVAL = 0.5
 
 MIN_PART_SIZE = 64 * 1024 * 1024
 BENCH_BYTES_PER_STREAM = 16 * 1024 * 1024
@@ -33,33 +38,96 @@ MAX_STREAMS_HARD = 64
 RESERVED_FDS = 64
 
 
+@dataclass(frozen=True)
+class Source:
+    url: URL
+    size: int | None
+    ranges: bool
+    validator: str | None = None
+
+
 @dataclass
 class PartProgress:
-    index: int
     start: int
     end: int
     downloaded: int = 0
     retries: int = 0
     status: str = "wait"
-    last_error: str = ""
     started_at: float = 0.0
+    initial_bytes: int = 0
 
     @property
     def size(self) -> int:
         return self.end - self.start + 1
 
     @property
-    def percent(self) -> float:
-        if self.size <= 0:
-            return 100.0
-        return min(100.0, self.downloaded * 100.0 / self.size)
-
-    @property
     def speed(self) -> float:
         if self.started_at <= 0:
             return 0.0
         elapsed = max(time.monotonic() - self.started_at, 1e-6)
-        return self.downloaded / elapsed
+        return max(0, self.downloaded - self.initial_bytes) / elapsed
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """Offsets count actual writes. The length of a preallocated file is not progress."""
+    name: str
+    size: int
+    mtime_ns: int
+    device: int
+    inode: int
+    validator: str | None
+    offsets: list[int]
+
+    @classmethod
+    def capture(cls, partial: Path, source: Source, parts: list[PartProgress]):
+        info = partial.stat()
+        offsets = [
+            p.downloaded if p.downloaded < p.size or p.status == "done" else 0
+            for p in parts
+        ]
+        return cls(partial.name, info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino,
+                   source.validator, offsets)
+
+    def owned_file(self, folder: Path) -> Path | None:
+        # A saved job must never reopen or remove an unrelated file at the same path.
+        if not re.fullmatch(r"AsyncDownload-[a-zA-Z0-9_]+\.part", self.name):
+            return None
+        path = folder / self.name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino)
+                == (self.size, self.mtime_ns, self.device, self.inode)):
+            return path
+        return None
+
+    def discard(self, folder: Path) -> None:
+        partial = self.owned_file(folder)
+        if partial:
+            partial.unlink(missing_ok=True)
+
+    def restore(self, source: Source) -> list[PartProgress] | None:
+        if (not source.ranges or source.size != self.size or self.validator != source.validator
+                or not 1 <= len(self.offsets) <= min(MAX_STREAMS_HARD, self.size)):
+            return None
+        parts = build_parts(self.size, len(self.offsets))
+        for part, offset in zip(parts, self.offsets):
+            if type(offset) is not int or not 0 <= offset <= part.size:
+                return None
+            part.downloaded = part.initial_bytes = offset
+            if offset == part.size:
+                part.status = "done"
+        return parts
+
+
+@dataclass
+class TransferState:
+    checkpoint: Checkpoint | None = None
+    keep_on_stop: bool = False
+    proxy: ProxySettings = ProxySettings()
 
 
 def format_bytes(value: float) -> str:
@@ -131,61 +199,61 @@ def build_timeout() -> aiohttp.ClientTimeout:
     )
 
 
-def build_connector(streams: int) -> aiohttp.TCPConnector:
-    return aiohttp.TCPConnector(
-        limit=streams,
-        limit_per_host=streams,
-        force_close=True,
-        enable_cleanup_closed=True,
-        ssl=False,
-    )
+def request_url(value: str) -> URL:
+    if re.search(r"[\s\x00-\x1f\x7f]", value):
+        raise ValueError("Ссылка содержит пробелы или управляющие символы.")
+    url = URL(value)
+    if "%" not in value:
+        return url
+    # Keep IDNA and host normalization, but preserve existing escapes in signed targets.
+    raw = URL(value, encoded=True)
+    if re.search(r"%(?![0-9a-fA-F]{2})", raw.raw_path_qs):
+        return url
+    safe = "/!$&'()*+,;=:@%"
+    return URL.build(scheme=url.scheme, authority=url.raw_authority,
+                     path=quote(raw.raw_path, safe=safe),
+                     query_string=quote(raw.raw_query_string, safe=safe + "?"), encoded=True)
 
 
-def build_headers() -> dict[str, str]:
-    return {
-        "Accept-Encoding": "identity",
-        "Connection": "close",
-        "User-Agent": "Python/3.12 aiohttp range-downloader",
-    }
+async def probe(session: aiohttp.ClientSession, url: str) -> Source:
+    target = request_url(url)
+    # A connection can break before the first response, before part retries apply.
+    for delay in (0.5, 1, 2):
+        try:
+            return await _probe_once(session, target)
+        except aiohttp.ClientConnectorError:
+            raise
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
+            await asyncio.sleep(delay)
+    return await _probe_once(session, target)
 
 
-async def probe(session: aiohttp.ClientSession, url: str) -> tuple[str, int, bool]:
-    async with session.head(url, allow_redirects=True) as response:
+async def _probe_once(session: aiohttp.ClientSession, url: URL) -> Source:
+    # A real range request also works for servers that reject HEAD or misreport Accept-Ranges.
+    async with session.get(url, headers={"Range": "bytes=0-0"}) as response:
+        final_url = response.url
+        if response.status in (400, 416):
+            # Some servers reject Range entirely, and empty files have no byte 0.
+            return Source(final_url, None, False)
         response.raise_for_status()
-        final_url = str(response.url)
-        content_length = response.headers.get("Content-Length")
-        accept_ranges = (response.headers.get("Accept-Ranges") or "").lower()
-
-    if content_length and accept_ranges == "bytes":
-        return final_url, int(content_length), True
-
-    async with session.get(
-            url,
-            headers={"Range": "bytes=0-0"},
-            allow_redirects=True,
-    ) as response:
-        final_url = str(response.url)
-
         if response.status == 206:
-            content_range = response.headers.get("Content-Range", "")
-            total_size = content_range.rsplit("/", 1)[-1]
-            if total_size.isdigit():
-                return final_url, int(total_size), True
-
-        response.raise_for_status()
-        content_length = response.headers.get("Content-Length")
-        if content_length and content_length.isdigit():
-            return final_url, int(content_length), False
-
-    raise RuntimeError("Не смог определить размер файла")
+            match = re.fullmatch(r"bytes 0-0/([1-9][0-9]*)", response.headers.get("Content-Range", ""), re.I)
+            if not match:
+                raise RuntimeError("Сервер вернул неверный диапазон при проверке файла.")
+            tag = response.headers.get("ETag", "")
+            validator = tag if tag.startswith('"') else response.headers.get("Last-Modified")
+            return Source(final_url, int(match[1]), True, validator)
+        if response.status != 200:
+            raise RuntimeError(f"Вместо файла сервер вернул HTTP {response.status}.")
+        return Source(final_url, response.content_length, False)
 
 
 async def bench_one(
         session: aiohttp.ClientSession,
-        url: str,
+        url: URL,
         start: int,
         end: int,
-) -> int:
+) -> None:
     headers = {"Range": f"bytes={start}-{end}"}
     received = 0
 
@@ -198,15 +266,14 @@ async def bench_one(
 
     expected = end - start + 1
     if received != expected:
-        raise RuntimeError(f"bench получил {received}, ожидал {expected}")
-
-    return received
+        raise RuntimeError(f"Получено {received} байт вместо {expected}.")
 
 
 async def benchmark_stream_count(
-        url: str,
+        url: URL,
         total_size: int,
         candidates: list[int],
+        connection: Connection,
 ) -> int:
     good_results: list[tuple[int, float]] = []
 
@@ -223,37 +290,22 @@ async def benchmark_stream_count(
         if required > total_size:
             continue
 
-        timeout = build_timeout()
-        connector = build_connector(streams)
-
-        async with aiohttp.ClientSession(
-                timeout=timeout,
-                headers=build_headers(),
-                auto_decompress=False,
-                connector=connector,
-        ) as session:
-            tasks = []
-            cursor = 0
-
-            for _ in range(streams):
-                start = cursor
-                end = start + bench_part - 1
-                tasks.append(asyncio.create_task(bench_one(session, url, start, end)))
-                cursor = end + 1
-
+        async with connection.session(streams, build_timeout()) as session:
             started_at = time.monotonic()
-
             try:
-                results = await asyncio.gather(*tasks)
-            except Exception:
+                async with asyncio.TaskGroup() as group:
+                    for index in range(streams):
+                        start = index * bench_part
+                        group.create_task(bench_one(session, url, start, start + bench_part - 1))
+            except ExceptionGroup:
                 break
 
             elapsed = max(time.monotonic() - started_at, 1e-6)
-            speed = sum(results) / elapsed
+            speed = required / elapsed
             good_results.append((streams, speed))
 
     if not good_results:
-        return 4
+        return min(4, get_reasonable_stream_cap(total_size))
 
     good_results.sort(key=lambda item: item[1], reverse=True)
     return good_results[0][0]
@@ -266,218 +318,308 @@ def build_parts(total_size: int, streams: int) -> list[PartProgress]:
 
     for index in range(streams):
         end = total_size - 1 if index == streams - 1 else start + part_size - 1
-        parts.append(PartProgress(index=index, start=start, end=end))
+        parts.append(PartProgress(start=start, end=end))
         start = end + 1
 
     return parts
 
 
-async def download_range(
+async def download_part(
         session: aiohttp.ClientSession,
-        url: str,
+        source: Source,
         output_path: Path,
         part: PartProgress,
 ) -> None:
-    if part.started_at == 0.0:
-        part.started_at = time.monotonic()
-
-    while part.downloaded < part.size:
-        current_start = part.start + part.downloaded
-        headers = {"Range": f"bytes={current_start}-{part.end}"}
+    part.started_at = time.monotonic()
+    while True:
+        headers = {}
+        if source.ranges:
+            start = part.start + part.downloaded
+            headers["Range"] = f"bytes={start}-{part.end}"
+            if source.validator:
+                headers["If-Range"] = source.validator
+        else:
+            # Without ranges a retry must restart from the beginning.
+            part.downloaded = 0
 
         try:
             part.status = "connect"
+            async with session.get(source.url, headers=headers) as response:
+                response.raise_for_status()
+                if source.ranges:
+                    expected = f"bytes {start}-{part.end}/{source.size}"
+                    actual = response.headers.get("Content-Range", "").lower()
+                    if response.status != 206 or actual != expected:
+                        raise RuntimeError("Файл изменился или сервер вернул неверный диапазон.")
+                elif response.status != 200:
+                    raise RuntimeError(f"Вместо файла сервер вернул HTTP {response.status}.")
 
-            async with session.get(url, headers=headers) as response:
-                if response.status != 206:
-                    raise RuntimeError(f"Ожидал 206, получил {response.status}")
+                length = response.content_length
+                if source.size is None:
+                    part.end = (length or 0) - 1
+                elif length is not None and length != part.size - part.downloaded:
+                    raise RuntimeError("Размер ответа не совпадает с запрошенным размером.")
 
                 part.status = "work"
-                part.last_error = ""
-
-                with open(output_path, "r+b", buffering=0) as file:
-                    file.seek(current_start)
-
+                known_size = source.size is not None or length is not None
+                with output_path.open("r+b" if source.ranges else "wb", buffering=0) as file:
+                    file.seek(part.start + part.downloaded)
                     async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                        file.write(chunk)
+                        if known_size and part.downloaded + len(chunk) > part.size:
+                            raise RuntimeError("Сервер прислал больше данных, чем ожидалось.")
+                        if file.write(chunk) != len(chunk):
+                            raise OSError("Не удалось записать все данные на диск.")
                         part.downloaded += len(chunk)
 
-                        if part.status != "work":
-                            part.status = "work"
-
-                        if part.last_error:
-                            part.last_error = ""
-
-            if part.downloaded >= part.size:
+                if not known_size:
+                    part.end = part.downloaded - 1
+                if part.downloaded != part.size:
+                    raise aiohttp.ClientPayloadError("Получен неполный файл.")
                 part.status = "done"
-                part.last_error = ""
                 return
 
-        except Exception as exc:
+        except aiohttp.ClientSSLError:
+            raise
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError,
+                aiohttp.ClientResponseError, TimeoutError) as exc:
+            if isinstance(exc, aiohttp.ClientResponseError) and exc.status not in (408, 429, 500, 502, 503, 504):
+                raise
+            if part.retries >= MAX_RETRIES_PER_PART:
+                part.status = "failed"
+                raise RuntimeError(f"Обрыв соединения. Исчерпаны все попытки ({part.retries}).") from exc
             part.retries += 1
             part.status = f"retry#{part.retries}"
-            part.last_error = str(exc)
-
-            if part.retries > MAX_RETRIES_PER_PART:
-                part.status = "failed"
-                raise RuntimeError(
-                    f"Поток {part.index} превысил лимит retry: {part.last_error}"
-                ) from exc
-
-            await asyncio.sleep(min(10, 2 ** min(part.retries - 1, 3)))
-
-    part.status = "done"
-    part.last_error = ""
+            # If the server failed while closing a full segment, fetch that segment again.
+            if part.downloaded == part.size:
+                part.downloaded = 0
+            await asyncio.sleep(2 ** min(part.retries - 1, 3))
 
 
-async def download_single(
+async def download_parts(
         session: aiohttp.ClientSession,
-        url: str,
-        output_path: Path,
-) -> None:
-    async with session.get(url) as response:
-        response.raise_for_status()
-
-        with open(output_path, "wb", buffering=0) as file:
-            async for chunk in response.content.iter_chunked(CHUNK_SIZE):
-                file.write(chunk)
-
-
-def render_progress(parts: list[PartProgress], total_size: int, started_at: float) -> str:
-    total_downloaded = sum(part.downloaded for part in parts)
-    total_percent = 100.0 if total_size <= 0 else total_downloaded * 100.0 / total_size
-
-    elapsed = max(time.monotonic() - started_at, 1e-6)
-    total_speed = total_downloaded / elapsed
-    remaining = max(0, total_size - total_downloaded)
-    eta = remaining / total_speed if total_speed > 0 else float("inf")
-
-    lines = [
-        f"Общий прогресс: {total_percent:6.2f}% | "
-        f"{format_bytes(total_downloaded)} / {format_bytes(total_size)} | "
-        f"{format_speed(total_speed)} | ETA {format_eta(eta)}"
-    ]
-
-    for part in parts:
-        status = part.status
-        if part.last_error:
-            status = f"{status} | {part.last_error}"
-
-        lines.append(
-            f"[{part.index:02d}] "
-            f"{part.percent:6.2f}% | "
-            f"{format_bytes(part.downloaded)} / {format_bytes(part.size)} | "
-            f"{format_speed(part.speed)} | "
-            f"{status}"
-        )
-
-    return "\n".join(lines)
-
-
-async def progress_reporter(
+        source: Source,
+        partial: Path,
         parts: list[PartProgress],
-        total_size: int,
-        stop_event: asyncio.Event,
+        report: Callable[[dict], None],
 ) -> None:
-    started_at = time.monotonic()
+    last_time = time.monotonic()
+    last_bytes = sum(p.downloaded for p in parts)
+    tasks = [asyncio.create_task(download_part(session, source, partial, part))
+             for part in parts if part.status != "done"]
+    try:
+        pending = tasks
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, timeout=PROGRESS_INTERVAL, return_when=asyncio.FIRST_EXCEPTION
+            )
+            for task in done:
+                task.result()
+            now = time.monotonic()
+            downloaded = sum(part.downloaded for part in parts)
+            report({
+                "phase": "download",
+                "total": sum(part.size for part in parts),
+                "downloaded": downloaded,
+                "speed": max(0, downloaded - last_bytes) / max(now - last_time, 1e-6),
+                "parts": [
+                    {"downloaded": p.downloaded, "size": p.size, "status": p.status,
+                     "retries": p.retries, "speed": p.speed}
+                    for p in parts
+                ],
+            })
+            last_bytes, last_time = downloaded, now
+    finally:
+        # Close every writer before deleting the temporary file, including on Windows.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # A cancellation or failure can land between progress notifications.
+        downloaded = sum(p.downloaded for p in parts)
+        if downloaded != last_bytes:
+            report({"phase": "download", "total": sum(p.size for p in parts),
+                    "downloaded": downloaded, "speed": 0, "parts": []})
 
-    while not stop_event.is_set():
-        text = render_progress(parts, total_size, started_at)
 
-        if sys.stdout.isatty():
-            print("\033[2J\033[H", end="")
+async def transfer(url: str, output: Path, streams: int, report: Callable[[dict], None],
+                   state: TransferState | None = None) -> None:
+    """Download to a new file, reporting snapshots on the caller's event loop."""
+    if not 0 <= streams <= MAX_STREAMS_HARD:
+        raise ValueError(f"Укажите от 1 до {MAX_STREAMS_HARD} потоков или 0 для автоподбора.")
+    if output.exists():
+        raise FileExistsError(f"Файл уже существует: {output.name}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    state = state or TransferState()
+    saved = state.checkpoint
+    report({"phase": "probe", "total": saved.size if saved else 0, "speed": 0, "parts": [],
+            "downloaded": sum(saved.offsets) if saved else 0, "resumable": True if saved else None})
+    partial = None
+    parts = None
+    try:
+        connection = Connection(state.proxy)
+        async with connection.session(MAX_STREAMS_HARD, build_timeout()) as session:
+            source = await probe(session, url)
+            total = source.size or 0
+            if saved:
+                previous = saved.owned_file(output.parent)
+                if previous:
+                    parts = saved.restore(source)
+                    if parts:
+                        partial = previous
+                    else:
+                        previous.unlink()
+                state.checkpoint = None
+            if not parts:
+                cap = get_reasonable_stream_cap(total) if source.ranges else 1
+                if streams == 0 and cap >= min(STREAM_CANDIDATES):
+                    report({"phase": "benchmark", "total": total, "downloaded": 0, "speed": 0, "parts": []})
+                    streams = await benchmark_stream_count(source.url, total, STREAM_CANDIDATES, connection)
+                parts = build_parts(total, min(cap, streams or 4))
+                with NamedTemporaryFile(dir=output.parent, prefix="AsyncDownload-", suffix=".part",
+                                        delete=False) as file:
+                    partial = Path(file.name)
+                    if source.ranges:
+                        file.truncate(total)
+            report({"phase": "download", "resumable": source.ranges, "total": total,
+                    "downloaded": sum(p.downloaded for p in parts), "speed": 0, "parts": []})
+            await download_parts(session, source, partial, parts, report)
+
+        if partial.stat().st_size != sum(part.size for part in parts):
+            raise RuntimeError("Размер скачанного файла не совпадает с ожидаемым.")
+
+        # POSIX rename can overwrite a file created while we were downloading.
+        if os.name == "nt":
+            partial.rename(output)
         else:
-            print("-" * 80)
+            os.link(partial, output)
+    except asyncio.CancelledError:
+        # download_parts has stopped all writers before this point. Use exact offsets,
+        # including bytes received since the last periodic progress notification.
+        if state.keep_on_stop and partial and parts:
+            downloaded = sum(p.downloaded for p in parts)
+            if source.ranges and downloaded:
+                state.checkpoint = Checkpoint.capture(partial, source, parts)
+                downloaded = sum(state.checkpoint.offsets)
+                partial = None
+            report({"phase": "download", "total": sum(p.size for p in parts),
+                    "downloaded": downloaded, "speed": 0, "parts": [], "resumable": source.ranges})
+        raise
+    finally:
+        if partial:
+            partial.unlink(missing_ok=True)
 
-        print(text, flush=True)
 
-        try:
-            await asyncio.wait_for(stop_event.wait(), timeout=PROGRESS_INTERVAL)
-        except asyncio.TimeoutError:
-            pass
-
-    text = render_progress(parts, total_size, started_at)
-
-    if sys.stdout.isatty():
-        print("\033[2J\033[H", end="")
-    else:
-        print("-" * 80)
-
-    print(text, flush=True)
-
-
-async def main() -> None:
-    timeout = build_timeout()
-
-    async with aiohttp.ClientSession(
-            timeout=timeout,
-            headers=build_headers(),
-            auto_decompress=False,
-            connector=build_connector(MAX_STREAMS_HARD),
-    ) as session:
-        final_url, total_size, can_range = await probe(session, URL)
-
-    print(f"URL: {final_url}")
-    print(f"Размер файла: {format_bytes(total_size)} ({total_size} bytes)")
-    print(f"Range support: {'yes' if can_range else 'no'}")
-    print(f"fd_soft_limit: {get_fd_soft_limit()}")
-    print(f"local_stream_cap: {get_local_stream_cap()}")
-    print(f"size_stream_cap: {get_size_stream_cap(total_size)}")
-    print(f"reasonable_stream_cap: {get_reasonable_stream_cap(total_size)}")
-
-    if not can_range:
-        async with aiohttp.ClientSession(
-                timeout=timeout,
-                headers=build_headers(),
-                auto_decompress=False,
-                connector=build_connector(1),
-        ) as session:
-            await download_single(session, final_url, OUTPUT)
-        print("Готово. Сервер без Range, скачал в 1 поток.")
+def print_progress(snapshot: dict) -> None:
+    if snapshot["phase"] == "probe":
+        print("Проверка файла…")
+        return
+    if snapshot["phase"] == "benchmark":
+        print("Подбор количества потоков…")
         return
 
-    if AUTO_TUNE:
-        selected_streams = await benchmark_stream_count(
-            final_url,
-            total_size,
-            STREAM_CANDIDATES,
+    total = snapshot["total"]
+    downloaded = snapshot["downloaded"]
+    speed = snapshot["speed"]
+    percent = f"{downloaded * 100 / total:6.2f}%" if total else "—"
+    eta = (total - downloaded) / speed if speed and total else float("inf")
+    lines = [
+        f"Общий прогресс: {percent} | "
+        f"{format_bytes(downloaded)} / {format_bytes(total) if total else '—'} | "
+        f"{format_speed(speed)} | ETA {format_eta(eta)}"
+    ]
+    for index, part in enumerate(snapshot["parts"]):
+        size = part["size"]
+        percent = f"{part['downloaded'] * 100 / size:6.2f}%" if size else "—"
+        lines.append(
+            f"[{index:02d}] {percent} | "
+            f"{format_bytes(part['downloaded'])} / {format_bytes(size) if size else '—'} | "
+            f"{format_speed(part['speed'])} | {part['status']}"
         )
-    elif REQUESTED_STREAMS > 0:
-        selected_streams = min(REQUESTED_STREAMS, get_reasonable_stream_cap(total_size))
-    else:
-        selected_streams = min(8, get_reasonable_stream_cap(total_size))
+    print("\033[2J\033[H" if sys.stdout.isatty() else "-" * 80 + "\n", end="")
+    print("\n".join(lines), flush=True)
 
-    print(f"selected_streams: {selected_streams}")
 
-    parts = build_parts(total_size, selected_streams)
+def _cli_items(args: argparse.Namespace) -> list[dict]:
+    if args.template is not None:
+        if args.urls or not args.start or not args.end:
+            raise ValueError("Для серии укажите --template, --start и --end без отдельных URL.")
+        from download_templates import template_items
 
-    with open(OUTPUT, "wb") as file:
-        file.truncate(total_size)
+        file_time = args.time if args.time is not None else "00:00:00"
+        return template_items(args.template, args.start, args.end, file_time, args.filename)
+    if not args.urls:
+        raise ValueError("Укажите хотя бы один URL или шаблон --template с диапазоном дат.")
+    if args.start is not None or args.end is not None or args.time is not None:
+        raise ValueError("Параметры --start, --end и --time требуют --template.")
+    if args.filename and len(args.urls) > 1:
+        raise ValueError("Параметр --filename подходит для одного URL или серии по шаблону.")
+    return [{"url": url, "name": args.filename} for url in args.urls]
 
-    stop_event = asyncio.Event()
 
-    async with aiohttp.ClientSession(
-            timeout=timeout,
-            headers=build_headers(),
-            auto_decompress=False,
-            connector=build_connector(selected_streams),
-    ) as session:
-        reporter_task = asyncio.create_task(
-            progress_reporter(parts, total_size, stop_event)
-        )
+async def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Скачивает файлы по ссылкам или по шаблону за каждый день выбранного периода.",
+        allow_abbrev=False,
+    )
+    parser.add_argument("urls", metavar="URL", nargs="*", help="одна или несколько ссылок HTTP или HTTPS")
+    parser.add_argument("-o", "--output", metavar="DIR", type=Path, default=Path.home() / "Downloads",
+                        help="папка для файлов (по умолчанию ~/Downloads)")
+    parser.add_argument("--streams", metavar="N", type=int, default=0,
+                        help=f"от 1 до {MAX_STREAMS_HARD} потоков, по умолчанию 0 для автоподбора")
+    parser.add_argument("--filename", metavar="NAME", default="",
+                        help="имя файла для одной ссылки или шаблон имени для серии")
+    series = parser.add_argument_group("Серия по датам")
+    series.add_argument("--template", metavar="URL_PATTERN",
+                        help="шаблон ссылки с полями {date}, {time}, {YYYY}, {MM}, {DD}, {HH}, {mm}, {ss}")
+    series.add_argument("--start", metavar="YYYY-MM-DD", help="первый день серии")
+    series.add_argument("--end", metavar="YYYY-MM-DD", help="последний день включительно")
+    series.add_argument("--time", metavar="HH:MM:SS", help="время в шаблоне (по умолчанию 00:00:00)")
+    args = parser.parse_intermixed_args(argv)
+    if not 0 <= args.streams <= MAX_STREAMS_HARD:
+        parser.error(f"Укажите от 1 до {MAX_STREAMS_HARD} потоков или 0 для автоподбора.")
 
+    from download_queue import _available, _error, _source, _url_key, validate_directory
+
+    try:
+        directory = validate_directory(str(args.output.expanduser().absolute()))
+        jobs = []
+        names, urls = set(), set()
+        next_suffix = {}
+        for item in _cli_items(args):
+            url, name = _source(item)
+            key = _url_key(url)
+            if key in urls:
+                continue
+            urls.add(key)
+            name = _available(directory, name, names, next_suffix)
+            names.add(name.casefold())
+            jobs.append((url, name))
+    except (ValueError, RuntimeError) as exc:
+        parser.error(str(exc))
+
+    failures = 0
+    for index, (url, filename) in enumerate(jobs, start=1):
+        output = directory / filename
+        print(f"\n=== [{index}/{len(jobs)}] {filename} ===")
         try:
-            tasks = [
-                asyncio.create_task(download_range(session, final_url, OUTPUT, part))
-                for part in parts
-            ]
-            await asyncio.gather(*tasks)
-        finally:
-            stop_event.set()
-            await reporter_task
+            await transfer(url, output, args.streams, print_progress)
+        except Exception as exc:
+            failures += 1
+            print(f"Ошибка загрузки {filename}. {_error(exc)}", file=sys.stderr)
+        else:
+            print(f"Готово. Файл сохранён в {output}")
 
-    print(f"Готово: {OUTPUT} ({total_size} bytes)")
+    if failures:
+        print(f"\nНе удалось скачать {failures} из {len(jobs)} файлов.", file=sys.stderr)
+        return 1
+
+    print(f"\nВсе файлы скачаны ({len(jobs)}).")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    # Redirected streams may use a Windows code page without Cyrillic.
+    for stream in (sys.stdout, sys.stderr):
+        if not stream.isatty():
+            stream.reconfigure(encoding="utf-8")
+    # Avoid Windows Proactor socket shutdown errors when closing concurrent connections.
+    raise SystemExit(asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop))

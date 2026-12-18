@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Async Download</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <aside class="rail">
+    <div class="brand">
+      <svg viewBox="0 0 42 42" width="40" height="40" fill="none" stroke="currentColor" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 4v22m-9-9 9 9 9-9"/>
+        <path d="M5 24v7l16 7 16-7v-7"/>
+      </svg>
+      <span>Async<br>Download</span>
+    </div>
+    <nav aria-label="Разделы">
+      <button data-page="downloads" aria-current="page" title="Загрузки"><i data-icon="download"></i><span>Загрузки</span><b id="activeCount" hidden></b></button>
+      <button data-page="schedule" title="Расписание"><i data-icon="calendar"></i><span>Расписание</span><b id="plannedCount" hidden></b></button>
+      <button data-page="history" title="История"><i data-icon="history"></i><span>История</span></button>
+    </nav>
+    <div class="railFoot">
+      <button id="settingsButton" title="Настройки"><i data-icon="gear"></i><span>Настройки</span></button>
+      <button id="disk" title="Папка загрузок">
+        <span class="driveLine"><span id="drive"></span></span>
+        <span class="track"><span id="used"></span></span>
+        <span id="free"></span>
+      </button>
+    </div>
+  </aside>
+  <main>
+    <header>
+      <h1 id="pageTitle">Загрузки</h1>
+      <div class="row">
+        <button id="openDefault" class="btn" title="Открыть папку загрузок"><i data-icon="folder"></i><span>Папка загрузок</span></button>
+        <button class="btn primary" id="newJob"><i data-icon="plus"></i><span>Новая загрузка</span></button>
+      </div>
+    </header>
+    <section id="downloads">
+      <div class="overview">
+        <div class="banner">
+          <div class="art"><img src="transfer.svg" alt=""></div>
+          <div class="quick">
+            <label class="quickTitle" for="quickUrl">Ссылка на файл</label>
+            <form id="quickForm">
+              <input id="quickUrl" type="url" required placeholder="https://" spellcheck="false" autocomplete="off">
+              <button class="btn mint" type="submit">Скачать</button>
+            </form>
+            <div class="quickActions">
+              <button id="scheduleQuick"><i data-icon="clock"></i>Запланировать</button>
+              <button id="templatesQuick"><i data-icon="template"></i>Шаблоны</button>
+            </div>
+          </div>
+        </div>
+        <div class="metrics">
+          <div>Скорость загрузки<strong id="speed">0 Б/с</strong></div>
+          <div>Загружено сегодня<strong id="today">0 Б</strong></div>
+          <div>Ближайший запуск<strong id="next">Не запланирован</strong></div>
+        </div>
+        <div class="connectionBar">
+          <button id="connectionMode" title="Настроить прокси"><span id="modeLabel">Без прокси</span><i data-icon="right"></i></button>
+          <button id="lastTest" title="Показать результат проверки" hidden></button>
+          <button id="checkSpeed" class="link" title="Проверить скорость скачивания с Cloudflare (до 16 МБ)"><span>Проверить скорость</span></button>
+        </div>
+      </div>
+      <section class="panel" id="queuePanel">
+        <div class="panelTitle"><h2>Очередь</h2><span class="count" id="queueCount">0</span></div>
+        <div id="queueList"></div>
+        <div class="empty" id="emptyQueue">
+
+          <h3>Очередь пуста</h3>
+        </div>
+      </section>
+      <section class="panel" id="recent" hidden>
+        <div class="panelTitle"><h2>Последние загрузки</h2><button class="link" id="showHistory">Вся история<i data-icon="right"></i></button></div>
+        <div id="recentList"></div>
+      </section>
+    </section>
+    <section id="schedule" hidden>
+      <p class="note">Время местное. Пропущенные загрузки начнутся при следующем запуске программы.</p>
+      <div class="panel">
+        <div class="panelTitle">
+          <h2>Запланированные загрузки</h2><span class="count" id="scheduleCount"></span>
+          <button type="button" class="link" id="cancelScheduled" disabled>Отменить все</button>
+        </div>
+        <div id="plannedList"></div>
+        <div id="emptySchedule" class="empty">
+          <h3>Расписание пусто</h3>
+          <button class="btn" id="scheduleFirst">Запланировать</button>
+        </div>
+      </div>
+    </section>
+    <section id="history" hidden>
+      <div class="filters">
+        <label class="fieldIcon"><i data-icon="search"></i><input id="search" type="search" placeholder="Поиск по имени файла или сайту" aria-label="Поиск по имени файла или сайту"></label>
+        <select id="filter" aria-label="Статус">
+          <option value="">Все статусы</option>
+          <option value="completed">Завершённые</option>
+          <option value="failed">С ошибкой</option>
+          <option value="cancelled">Отменённые</option>
+        </select>
+      </div>
+      <div class="panel">
+        <div id="historyList"></div>
+        <div id="emptyHistory" class="empty">
+          <h3>История пуста</h3>
+          <p hidden></p>
+        </div>
+        <button id="more" class="link" hidden>Показать ещё</button>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="editor" aria-labelledby="dialogTitle">
+    <form id="details">
+      <div class="modalTitle">
+        <h2 id="dialogTitle">Новая загрузка</h2>
+        <button type="button" class="iconBtn" data-close title="Закрыть"><i data-icon="close"></i></button>
+      </div>
+      <div class="fields">
+        <div class="switch" id="source">
+          <button type="button" aria-pressed="true" id="single">По ссылке</button>
+          <button type="button" aria-pressed="false" id="batch">По шаблону</button>
+        </div>
+        <fieldset id="fileFields">
+          <label>Ссылка на файл<input type="url" required id="url" placeholder="https://" spellcheck="false" autocomplete="off"></label>
+          <label>Имя файла<input id="name" placeholder="Из ссылки" autocomplete="off"></label>
+        </fieldset>
+        <fieldset id="batchFields" hidden disabled>
+          <div class="templateBar">
+            <label>Шаблон
+              <select id="templateList"><option value="">Новый шаблон</option></select>
+            </label>
+            <button type="button" class="btn" id="saveTemplate">Сохранить шаблон</button>
+            <button type="button" id="deleteTemplate" class="iconBtn" title="Удалить шаблон" hidden><i data-icon="trash"></i></button>
+          </div>
+          <div class="patternField">
+            <div class="markers">
+              <label for="pattern">Шаблон ссылки</label>
+              <button type="button" data-marker="date" title="Вставить дату в формате ГГГГ-ММ-ДД">{date}</button>
+              <button type="button" data-marker="time" title="Вставить время в формате ЧЧ-ММ-СС">{time}</button>
+              <label>Вставить
+                <select id="extraMarker">
+                  <option value="">Другие метки</option>
+                  <option value="YYYY">Год {YYYY}</option>
+                  <option value="MM">Месяц {MM}</option>
+                  <option value="DD">День {DD}</option>
+                  <option value="HH">Часы {HH}</option>
+                  <option value="mm">Минуты {mm}</option>
+                  <option value="ss">Секунды {ss}</option>
+                </select>
+              </label>
+            </div>
+            <input id="pattern" required spellcheck="false" autocomplete="off" placeholder="https://example.org/files/report-{date}.zip">
+          </div>
+          <label>Имя файла
+            <input id="templateFilename" spellcheck="false" placeholder="Из ссылки">
+          </label>
+          <div class="columns">
+            <label>С даты<input type="date" id="start" required></label>
+            <label>По дату включительно<input type="date" id="end" required></label>
+            <label id="fileTimeLabel" hidden>Время файла<input type="time" step="1" id="fileTime" required></label>
+          </div>
+          <output id="templatePreview" class="preview" hidden></output>
+        </fieldset>
+        <fieldset id="preferences">
+          <label><span id="dirLabel">Сохранить в папку</span>
+            <span class="row">
+              <input id="directory" required spellcheck="false">
+              <button type="button" class="btn" id="browse" title="Выбрать папку">Обзор</button>
+            </span>
+          </label>
+          <label>Число потоков
+            <span class="row">
+              <select id="streamMode"><option value="auto">Автоматически</option><option value="manual">Указать вручную</option></select>
+              <input id="streams" type="number" min="1" max="64" required aria-label="Максимум потоков">
+            </span>
+          </label>
+          <p class="hint" id="streamHint">Без поддержки HTTP Range загрузка идёт в один поток.</p>
+        </fieldset>
+        <fieldset id="proxySettings" hidden disabled>
+          <legend>Прокси-сервер</legend>
+          <div id="proxyModes">
+            <label><input type="radio" name="proxyMode" value="none" checked>Без прокси</label>
+            <label><input type="radio" name="proxyMode" value="system">Системный прокси</label>
+            <label><input type="radio" name="proxyMode" value="custom">Свой прокси</label>
+          </div>
+          <p class="hint" id="proxyHint"></p>
+          <fieldset id="customProxy" hidden disabled>
+            <div class="server">
+              <label>Тип<select id="proxyScheme"><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></label>
+              <label>Адрес сервера<input id="proxyHost" required placeholder="IP-адрес или имя сервера" spellcheck="false" autocomplete="off"></label>
+              <label>Порт<input id="proxyPort" type="number" min="1" max="65535" required></label>
+            </div>
+            <div class="auth">
+              <label>Логин<input id="proxyLogin" placeholder="Необязательно" autocomplete="off" spellcheck="false"></label>
+              <label>Пароль<input id="proxyPassword" type="password" placeholder="Необязательно" autocomplete="new-password"></label>
+            </div>
+            <label id="forgetRow" hidden><input type="checkbox" id="forgetPassword">Удалить сохранённый пароль</label>
+          </fieldset>
+          <p class="hint">Новый прокси действует со следующего запуска или возобновления загрузки.</p>
+        </fieldset>
+        <div id="timing">
+          <label id="toggleLater"><input type="checkbox" id="later">Запланировать загрузку</label>
+          <fieldset id="scheduleFields" hidden disabled>
+            <label id="seriesPlan" hidden>Режим загрузки
+              <select id="seriesMode">
+                <option value="daily">По одному в день</option>
+                <option value="together">Все в один день</option>
+              </select>
+            </label>
+            <label><span id="timeLabel">Начать по местному времени</span>
+              <input type="datetime-local" aria-label="Начать по местному времени" id="when" required>
+            </label>
+          </fieldset>
+          <p id="scheduleHint" class="hint" aria-live="polite"></p>
+        </div>
+      </div>
+      <p class="error" role="alert" hidden></p>
+      <footer>
+        <button class="btn" type="button" data-close>Отмена</button>
+        <button id="submitJob" class="btn primary" type="submit">Скачать</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="testDialog" aria-labelledby="testTitle">
+    <div class="modalTitle">
+      <h2 id="testTitle">Проверка скорости</h2>
+      <button type="button" class="iconBtn" data-close title="Закрыть"><i data-icon="close"></i></button>
+    </div>
+    <div class="testBody">
+      <div class="meter">
+        <div id="testRoute"></div>
+        <div class="reading"><strong id="testMbps">—</strong> Мбит/с</div>
+        <svg id="chart" viewBox="0 0 480 72" preserveAspectRatio="none" aria-hidden="true">
+          <path id="trace" fill="none" stroke="#53ebce" stroke-width="2.5" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="testStats">
+        <div>Скорость в байтах<strong id="testRate">—</strong></div>
+        <div>Задержка<strong id="testLatency">—</strong></div>
+        <div>Получено<strong id="testBytes">—</strong></div>
+      </div>
+      <p id="testMessage" role="status"></p>
+      <p id="testActive" hidden>Параллельные загрузки могут снизить результат.</p>
+    </div>
+    <footer>
+      <button type="button" class="btn" data-close>Закрыть</button>
+      <button type="button" class="btn primary" id="testAction">Остановить</button>
+    </footer>
+  </dialog>
+  <dialog id="templateDialog" aria-labelledby="templateHeading">
+    <form id="templateForm">
+      <div class="modalTitle"><h2 id="templateHeading">Сохранить шаблон</h2></div>
+      <div class="fields">
+        <label>Название<input id="templateTitle" maxlength="100" required autocomplete="off"></label>
+        <p class="hint">Ссылка, имя файла, папка и число потоков сохранятся на этом компьютере.</p>
+      </div>
+      <p class="error" role="alert" hidden></p>
+      <footer>
+        <button type="button" class="btn" data-close>Отмена</button>
+        <button type="submit" class="btn primary" id="confirmTemplate">Сохранить</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="confirmTitle">
+    <form id="decision">
+      <div class="modalTitle"><h2 id="confirmTitle"></h2></div>
+      <div class="fields"><strong id="confirmFile"></strong><p id="confirmText"></p></div>
+      <p class="error" role="alert" hidden></p>
+      <footer>
+        <button type="button" class="btn" data-close autofocus>Назад</button>
+        <button type="submit" class="btn danger" id="agree"></button>
+      </footer>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <script src="app.js"></script>
+</body>
+</html>
